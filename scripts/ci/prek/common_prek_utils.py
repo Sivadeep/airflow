@@ -114,14 +114,43 @@ def run_command(*args, **kwargs) -> None:
         print("#" * min(len(text), 200), file=sys.stderr)
 
 
-def read_airflow_version() -> str:
-    ast_obj = ast.parse((AIRFLOW_CORE_SOURCES_PATH / "airflow" / "__init__.py").read_text())
-    for node in ast_obj.body:
-        if isinstance(node, ast.Assign):
-            if node.targets[0].id == "__version__":  # type: ignore[attr-defined]
-                return ast.literal_eval(node.value)
+def read_top_level_module_constant(path: Path, name: str) -> Any:
+    """Read a top-level constant assignment from a Python module without importing it.
 
-    raise RuntimeError("Couldn't find __version__ in AST")
+    Supports plain assignments (``name = value``), chained / multi-target assignments
+    (``a = name = value``) and PEP 526 annotated assignments (``name: T = value``).
+    Tuple/list targets (``a, b = ...``) are silently skipped — they cannot bind a
+    plain top-level constant we care about, and walking ``ast.Tuple`` as if it were
+    an ``ast.Name`` would crash. The first matching binding in source order wins,
+    mirroring Python's own evaluation order.
+
+    The right-hand side is evaluated with :func:`ast.literal_eval`, so only Python
+    literals (numbers, strings, tuples/lists/dicts/sets of literals, booleans and
+    ``None``) are supported. Any other expression raises ``ValueError`` from
+    ``literal_eval`` — that is intentional, the caller is asking for a constant.
+
+    :raises RuntimeError: if no matching top-level assignment to ``name`` is found.
+    """
+    tree = ast.parse(path.read_text(), filename=str(path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    return ast.literal_eval(node.value)
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and node.target.id == name
+                and node.value is not None
+            ):
+                return ast.literal_eval(node.value)
+    raise RuntimeError(f"{name!r} not found at module top level in {path}")
+
+
+def read_airflow_version() -> str:
+    return read_top_level_module_constant(
+        AIRFLOW_CORE_SOURCES_PATH / "airflow" / "__init__.py", "__version__"
+    )
 
 
 GLOBAL_CONSTANTS_PATH = (
@@ -131,13 +160,7 @@ GLOBAL_CONSTANTS_PATH = (
 
 def _read_global_constants_assignment(name: str) -> Any:
     """Read a top-level assignment from global_constants.py."""
-    tree = ast.parse(GLOBAL_CONSTANTS_PATH.read_text())
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == name:
-                    return ast.literal_eval(node.value)
-    raise RuntimeError(f"{name} not found in global_constants.py")
+    return read_top_level_module_constant(GLOBAL_CONSTANTS_PATH, name)
 
 
 def read_allowed_kubernetes_versions() -> list[str]:
