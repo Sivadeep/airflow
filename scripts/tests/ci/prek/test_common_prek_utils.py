@@ -33,6 +33,7 @@ from ci.prek.common_prek_utils import (
     read_airflow_version,
     read_allowed_kubernetes_versions,
     read_default_python_major_minor_version_for_images,
+    read_top_level_module_constant,
     resolve_github_token,
     retrieve_gh_token,
     temporary_tsc_project,
@@ -335,6 +336,74 @@ class TestReadAirflowVersion:
         assert len(parts) >= 3
         assert parts[0].isdigit()
         assert parts[1].isdigit()
+
+
+class TestReadTopLevelModuleConstant:
+    @pytest.fixture
+    def write_module(self, tmp_path):
+        """Helper to materialize a synthetic module.py with the given source."""
+
+        def _write(source: str) -> Path:
+            path = tmp_path / "module.py"
+            path.write_text(source)
+            return path
+
+        return _write
+
+    def test_plain_assignment(self, write_module):
+        path = write_module('FOO = "bar"\n')
+        assert read_top_level_module_constant(path, "FOO") == "bar"
+
+    def test_annotated_assignment(self, write_module):
+        path = write_module('__version__: str = "3.0.0"\n')
+        assert read_top_level_module_constant(path, "__version__") == "3.0.0"
+
+    def test_annotated_assignment_without_value_is_skipped(self, write_module):
+        path = write_module('FOO: str\nFOO = "bar"\n')
+        assert read_top_level_module_constant(path, "FOO") == "bar"
+
+    def test_chained_assignment(self, write_module):
+        path = write_module('A = __version__ = "1.2.3"\n')
+        assert read_top_level_module_constant(path, "__version__") == "1.2.3"
+        assert read_top_level_module_constant(path, "A") == "1.2.3"
+
+    def test_tuple_target_does_not_crash(self, write_module):
+        # Regression: previously ``node.targets[0].id`` raised AttributeError
+        # because ast.Tuple has no .id, masked only by ``# type: ignore``.
+        path = write_module('a, b = 1, 2\n__version__ = "9.9.9"\n')
+        assert read_top_level_module_constant(path, "__version__") == "9.9.9"
+
+    def test_returns_first_match_in_source_order(self, write_module):
+        path = write_module('FOO = "first"\nFOO = "second"\n')
+        assert read_top_level_module_constant(path, "FOO") == "first"
+
+    def test_supports_non_string_literals(self, write_module):
+        path = write_module("VERSIONS = ['1.30', '1.31']\nFLAG = True\nCOUNT = 7\n")
+        assert read_top_level_module_constant(path, "VERSIONS") == ["1.30", "1.31"]
+        assert read_top_level_module_constant(path, "FLAG") is True
+        assert read_top_level_module_constant(path, "COUNT") == 7
+
+    def test_ignores_nested_assignment(self, write_module):
+        # Top-level only — assignments inside functions/classes must not be picked up.
+        path = write_module(
+            "def make():\n"
+            '    FOO = "nested"\n'
+            "    return FOO\n"
+            "\n"
+            'FOO = "top"\n'
+        )
+        assert read_top_level_module_constant(path, "FOO") == "top"
+
+    def test_missing_name_raises_runtime_error(self, write_module):
+        path = write_module('OTHER = "x"\n')
+        with pytest.raises(RuntimeError, match="'MISSING' not found at module top level"):
+            read_top_level_module_constant(path, "MISSING")
+
+    def test_non_literal_value_raises_value_error(self, write_module):
+        # ast.literal_eval rejects expressions that aren't pure literals.
+        path = write_module("FOO = some_function()\n")
+        with pytest.raises(ValueError):
+            read_top_level_module_constant(path, "FOO")
 
 
 class TestReadAllowedKubernetesVersions:
